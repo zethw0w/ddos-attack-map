@@ -1,4 +1,3 @@
-# REFERÊNCIAS: [REF 1] @vishnurg - Pipeline IP→lat/lng com geoip2.database.Reader + GeoLite2-City.mmdb
 """
 =============================================================================
   MÓDULO: Geolocalização de IPs
@@ -20,7 +19,6 @@ from typing import Dict, Optional
 
 logger = logging.getLogger("geolocation")
 
-# Tenta importar geoip2 (pode não estar instalado ainda)
 try:
     import geoip2.database
     import geoip2.errors
@@ -33,7 +31,6 @@ except ImportError:
     )
 
 
-# Banco de localizações conhecidas para fallback
 KNOWN_LOCATIONS = {
     "US": {"country": "United States", "lat": 37.09, "lng": -95.71,
            "cities": [
@@ -145,7 +142,6 @@ class GeoLocator:
         self.reader = None
         self._cache: Dict[str, dict] = {}
 
-        # Procura o banco de dados em locais comuns (Linux + Windows)
         search_paths = [
             db_path,
             "data/GeoLite2-City.mmdb",
@@ -153,10 +149,8 @@ class GeoLocator:
             os.path.join("backend", "data", "GeoLite2-City.mmdb"),
             os.path.expanduser("~/GeoLite2-City.mmdb"),
             os.path.expanduser("~/Downloads/GeoLite2-City.mmdb"),
-            # Windows paths
             os.path.join(os.environ.get("USERPROFILE", ""), "Downloads", "GeoLite2-City.mmdb"),
             os.path.join(os.environ.get("USERPROFILE", ""), "Desktop", "GeoLite2-City.mmdb"),
-            # Linux paths
             "/usr/share/GeoIP/GeoLite2-City.mmdb",
         ]
 
@@ -203,13 +197,11 @@ class GeoLocator:
                 "timezone": "America/Chicago"
             }
         """
-        # Cache hit
         if ip in self._cache:
             return self._cache[ip]
 
         result = None
 
-        # Tenta GeoLite2
         if self.reader:
             try:
                 response = self.reader.city(ip)
@@ -226,14 +218,11 @@ class GeoLocator:
             except Exception as e:
                 logger.debug(f"Erro ao localizar {ip}: {e}")
 
-        # Fallback: geolocalização simulada
         if result is None:
             result = self._simulate_location(ip)
 
-        # Cache
         self._cache[ip] = result
         if len(self._cache) > 50000:
-            # Remove metade do cache quando fica muito grande
             keys = list(self._cache.keys())[:25000]
             for k in keys:
                 del self._cache[k]
@@ -255,7 +244,6 @@ class GeoLocator:
         cities = country_data["cities"]
         city_data = cities[ip_hash % len(cities)]
 
-        # Adiciona pequena variação para não empilhar todos no mesmo ponto
         lat_offset = ((ip_hash % 100) - 50) * 0.01
         lng_offset = ((ip_hash % 100) - 50) * 0.01
 

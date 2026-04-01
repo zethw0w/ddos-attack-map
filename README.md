@@ -1,108 +1,369 @@
-# Live DDoS Attack Map — Projeto Final de Cibersegurança
+# Live DDoS Attack Map
 
-Visualização em tempo real de ataques DDoS com pipeline de Threat Intelligence, ML, Honeypot e Packet Sniffer.
+Real-time DDoS attack visualization on a 3D globe with a 6-layer threat intelligence pipeline, hybrid ML classification, SQLite persistence, and MITRE ATT&CK mapping.
 
-## Arquitetura
+![License](https://img.shields.io/badge/license-MIT-blue)
+![Python](https://img.shields.io/badge/python-3.11+-green)
+![Node](https://img.shields.io/badge/node-20+-green)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.6-blue)
+
+![DDoS Attack Map Globe](docs/screenshots/screenshot_globe.png)
+
+---
+
+## Features
+
+- **3D Globe Visualization** — Three.js with NASA Blue Marble texture, severity-colored arcs, atmospheric glow, city dots
+- **Real-time WebSocket Streaming** — attacks broadcast to all connected clients with 500-packet history
+- **6-Layer Threat Intelligence Pipeline** — Cloudflare Radar → AbuseIPDB → GeoLite2 → ML → MITRE ATT&CK → SQLite
+- **3-Tier ML Classification** — CIC-DDoS2019 (99.65% binary / 94.03% multi-class) → IP Classifier (GradientBoosting + StandardScaler) → Rules fallback
+- **MITRE ATT&CK Mapping** — 16 attack types mapped to T1498/T1499/T1110/T1046 techniques
+- **SQLite Persistence** — 30-day history, CSV export, analytics endpoints
+- **SOC Dashboard** — live stats, trend indicators, attack log, severity distribution, top countries
+
+![Attack Feed with MITRE ATT&CK Tags](docs/screenshots/screenshot_feed.png)
+- **Honeypot Integration** — Cowrie SSH honeypot event monitoring
+- **Packet Sniffer** — Scapy-based SYN/UDP/ICMP/DNS flood detection
+- **Rate Limiting** — 30 req/min on ingest endpoint (slowapi)
+- **Optional API Auth** — X-API-Key header (disabled by default for demo use)
+- **TypeScript Frontend** — strict mode, typed interfaces for all data structures
+- **Docker Support** — multi-stage builds for backend and frontend
+- **CI/CD** — GitHub Actions: pytest + vitest + docker build on every push
+
+---
+
+## Architecture
 
 ```
-Frontend (React+Three.js) ←WebSocket→ FastAPI Backend
-                                         │
-                    ┌────────┬────────┬───┴────┬──────────┐
-                    │AbuseIPDB│Cloudflare│GeoLite2│ML Model │
-                    │[REF 1,2]│[REF 3]  │[REF 1] │[REF 8]  │
-                    └────────┴────────┴────────┴──────────┘
-                                    ▲
-                        ┌───────────┤
-                    Honeypot    Packet Sniffer
-                    [REF 4-7]    [REF 3,10]
+┌─────────────────────────────────────────────────────────────┐
+│              Frontend — React 18 + Three.js + TypeScript    │
+│   3D Globe  |  SOC Dashboard  |  Attack Log  |  MITRE Tags  │
+└──────────────────────────┬──────────────────────────────────┘
+                           │ WebSocket  ws://<host>:8000/ws/attacks
+                           ▼
+┌─────────────────────────────────────────────────────────────┐
+│                  FastAPI Backend (Python 3.11)              │
+│                                                             │
+│  Ingest → Geo → AbuseIPDB → ML → MITRE → Broadcast → SQLite │
+│                                                             │
+│  ┌──────────────┬──────────────┬─────────────────────────┐  │
+│  │ Cloudflare   │  AbuseIPDB   │  MaxMind GeoLite2       │  │
+│  │ Radar API    │  Cache+TTL   │  (simulated fallback)   │  │
+│  └──────────────┴──────────────┴─────────────────────────┘  │
+│                                                             │
+│  ┌──────────────────────────────────────────────────────┐   │
+│  │        3-Tier ML Classifier                          │   │
+│  │  1. CIC-DDoS2019 Binary    (99.65% accuracy)        │    │ 
+│  │  2. CIC-DDoS2019 Multi     (94.03% accuracy)        │    │
+│  │  3. IP Classifier + Scaler (GradientBoosting)       │    │
+│  │  4. Rules fallback         (always available)       │    │
+│  └──────────────────────────────────────────────────────┘   │
+└──────────────┬───────────────────────┬──────────────────────┘
+               │                       │
+       ┌───────┴───────┐     ┌─────────┴────────┐
+       │   Honeypot    │     │  Packet Sniffer   │
+       │  (Cowrie SSH) │     │  (Scapy — 5 ops)  │
+       └───────────────┘     └──────────────────┘
 ```
 
-## Setup Rápido
+---
+
+## Quick Start
+
+### Requirements
+
+- Python 3.11+
+- Node.js 20+
+- Git
+
+### 1. Clone and configure
 
 ```bash
-git clone https://github.com/seu-usuario/ddos-attack-map.git
+git clone https://github.com/your-username/ddos-attack-map.git
 cd ddos-attack-map
-python3 -m venv venv && source venv/bin/activate
-pip install fastapi uvicorn websockets aiohttp python-dotenv
 cp .env.example .env
-cd backend && uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-## Setup Completo
+The project runs **without any API keys** — simulated data is used automatically as fallback.
 
-### API Keys (gratuitas)
-- AbuseIPDB: https://www.abuseipdb.com/register (1000/dia)
-- MaxMind GeoLite2: https://www.maxmind.com/en/geolite2/signup
-- Cloudflare Radar: https://developers.cloudflare.com (público)
+### 2. Backend
 
-### Instalar tudo
 ```bash
 pip install -r requirements.txt
+cd backend
+python main.py
 ```
 
-### Treinar ML
+Backend available at:
+- API: `http://localhost:8000`
+- Swagger UI: `http://localhost:8000/docs`
+- WebSocket: `ws://localhost:8000/ws/attacks`
+
+### 3. Frontend
+
 ```bash
-cd backend && python -c "from threat_classifier import train_model; train_model()"
+cd frontend/app
+npm install
+npm run dev
 ```
 
-### Honeypot (VM separada)
+Open `http://localhost:5173`
+
+---
+
+## Docker
+
 ```bash
-git clone https://github.com/cowrie/cowrie.git && cd cowrie
-python3 -m venv cowrie-env && source cowrie-env/bin/activate
-pip install -r requirements.txt
-cp etc/cowrie.cfg.dist etc/cowrie.cfg
-sudo iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-port 2222
-bin/cowrie start
-# Integrar: python honeypot/honeypot_feed.py --test --api http://localhost:8000
+docker compose up --build
 ```
 
-### Packet Sniffer (requer root)
+| Service | URL |
+|---------|-----|
+| Frontend | `http://localhost` |
+| Backend API | `http://localhost:8000` |
+| Swagger UI | `http://localhost:8000/docs` |
+
 ```bash
+docker compose down
+```
+
+---
+
+## Configuration
+
+Copy `.env.example` to `.env` and fill in the values you want:
+
+```env
+# AbuseIPDB — IP reputation scoring (1000 req/day free)
+# Register at: https://www.abuseipdb.com/register
+ABUSEIPDB_API_KEY=
+
+# Cloudflare Radar — real DDoS data (public API, optional token)
+# Get at: https://dash.cloudflare.com/profile/api-tokens
+CLOUDFLARE_RADAR_TOKEN=
+
+# MaxMind GeoLite2 — IP geolocation
+# Register and download GeoLite2-City.mmdb from: https://dev.maxmind.com
+# Place the file at: data/GeoLite2-City.mmdb
+MAXMIND_LICENSE_KEY=
+
+# CORS allowed origins (comma-separated, for production)
+ALLOWED_ORIGINS=http://localhost:5173,http://localhost:3000
+
+# Optional API key for the /api/attacks/report endpoint
+# Leave empty to disable authentication (demo mode)
+# Generate: python -c "import secrets; print(secrets.token_hex(32))"
+API_SECRET_KEY=
+```
+
+Everything is optional — the system has graceful fallbacks for all missing configurations.
+
+---
+
+## ML Training
+
+The project ships with a rules-based fallback that requires no training. To enable the CIC-DDoS2019 models:
+
+### Dataset
+
+The CIC-DDoS2019 dataset comes in two formats:
+
+**Option A — Pre-extracted CSV (recommended)**
+
+Download directly from Kaggle as CSV files:
+```
+https://www.kaggle.com/datasets/dhoogla/cicddos2019
+```
+Files are named like `Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv` — despite the `.pcap` in the name, they are plain CSV files with pre-extracted network flow features.
+
+**Option B — Raw PCAP (binary)**
+
+If you downloaded raw PCAP captures from the [UNB official site](https://www.unb.ca/cic/datasets/ddos-2019.html), convert them first using CICFlowMeter:
+```bash
+# Download CICFlowMeter: https://github.com/ahlashkari/CICFlowMeter/releases
+java -jar CICFlowMeter.jar -f capture.pcap -c output/
+```
+Then use the generated CSV with the training script.
+
+### Training
+
+```bash
+cd backend
+
+# Multi-class classifier (11 attack types, ~94% accuracy)
+python train_cic_model.py --data data/Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv
+
+# Binary classifier (BENIGN vs DDoS, ~99% accuracy — faster)
+python train_cic_model.py --data data/Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv --binary
+
+# Multiple CSV files combined
+python train_cic_model.py --data data/combined.csv --max-samples 30000
+```
+
+Trained models are saved to `models/` and loaded automatically on next startup.
+
+---
+
+## Optional Modules
+
+### Packet Sniffer (requires admin/root)
+
+Detects SYN flood, UDP flood, ICMP flood, DNS amplification, and high-rate traffic in real time.
+
+```bash
+# Linux/macOS
 sudo python sniffer/packet_sniffer.py --interface eth0 --api http://localhost:8000
+
+# Windows (run terminal as Administrator)
+python sniffer/packet_sniffer.py --interface "Ethernet" --api http://localhost:8000
 ```
 
-### Frontend
+### Cowrie Honeypot Integration
+
+Monitors a running [Cowrie](https://github.com/cowrie/cowrie) SSH honeypot and forwards events to the map.
+
 ```bash
-npx create-react-app frontend && cd frontend && npm install three
-# Copie frontend/ddos-attack-map.jsx para src/ e importe no App.js
+# Point it at your Cowrie JSON log
+python honeypot/honeypot_feed.py --log ~/cowrie/var/log/cowrie/cowrie.json
+
+# Test mode (generates simulated honeypot events)
+python honeypot/honeypot_feed.py --test --api http://localhost:8000
 ```
 
-## Módulos
+---
 
-| Arquivo | Função | Referências |
-|---------|--------|-------------|
-| backend/main.py | FastAPI + WebSocket + pipeline | REF 9, 13, 14 |
-| backend/abuseipdb_client.py | Reputação de IPs | REF 1, 2 |
-| backend/geolocation.py | IP → lat/lng | REF 1 |
-| backend/cloudflare_radar.py | Dados DDoS + simulação | REF 3 |
-| backend/threat_classifier.py | ML (GradientBoosting) + regras | REF 8 |
-| honeypot/honeypot_feed.py | Monitor Cowrie em tempo real | REF 4, 5, 6, 7 |
-| sniffer/packet_sniffer.py | Detecção DDoS com Scapy | REF 3, 10 |
+## API Reference
 
-## Referências (14 fontes)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/stats` | System stats (realtime + database) |
+| GET | `/api/attacks/recent?limit=50` | Recent attacks (in-memory session) |
+| GET | `/api/attacks/by-country/{code}` | Filter attacks by source country |
+| POST | `/api/attacks/report` | Ingest attack from external source (rate limited: 30/min) |
+| GET | `/api/db/attacks` | Query SQLite with filters (country, severity, type, IP, date range) |
+| GET | `/api/db/stats` | Aggregated database analytics |
+| GET | `/api/db/timeline?hours=24` | Attacks per hour (for charts) |
+| GET | `/api/db/top/ips` | Top attacking IPs |
+| GET | `/api/db/top/countries` | Top source countries |
+| GET | `/api/db/top/types` | Top attack types |
+| GET | `/api/db/export` | Download all attacks as CSV |
+| GET | `/api/ml/info` | Loaded ML models and accuracy |
+| POST | `/api/ml/predict-flow` | Classify network flow with CIC-DDoS2019 model |
 
-### Medium
-- **[REF 1]** @vishnurg — "Turning Raw IP Data into a Global Cyber Threat Map" [Link](https://medium.com/@vishnurg/turning-raw-ip-data-into-a-global-cyber-threat-map-with-python-830b119cc4b1)
-- **[REF 2]** @onmouse0ver — "Automate Threat Analysis: AbuseIPDB" [Link](https://medium.com/@onmouse0ver/part-four-a-practical-guide-to-automate-threat-analysis-abuse-ipdb-combining-the-scripts-1a1b3b03b222)
-- **[REF 4]** @aakrsht — "Implementing Cowrie Honeypot System" [Link](https://aakrsht.medium.com/implementing-and-analysing-cowrie-honeypot-system-fbaa0c1798ff)
-- **[REF 5]** @ayodeledavid123 — "SSH Honeypot with Cowrie & Splunk" [Link](https://medium.com/@ayodeledavid123/building-an-ssh-honeypot-tracking-attackers-with-cowrie-splunk-5998a8ce3f28)
-- **[REF 6]** @pedrinazzim — "Cowrie Honeypot Log Analysis" [Link](https://medium.com/@pedrinazzim/weekend-plan-cowrie-honeypot-log-analysis-afd707f801f6)
-- **[REF 8]** @nayangoel — "ML in Cybersecurity: Beyond the Hype" [Link](https://medium.com/@nayangoel/machine-learning-in-cybersecurity-beyond-the-hype-bbbce459d189)
-- **[REF 10]** @genrunic — "DDoS Detection Using Python Scapy" [Link](https://medium.com/@genrunic/dos-ddos-detection-using-python-scapy-ea66ee59ac0f)
-- **[REF 14]** @sagar9225 — "Threat Intelligence Aggregator with Python" [Link](https://medium.com/@sagar9225/building-a-threat-intelligence-aggregator-using-python-and-apis-to-collect-and-correlate-data-c1a0df0afbac)
+Full interactive docs at `http://localhost:8000/docs`
 
-### Substack
-- **[REF 3]** @darkmarc — "DDoS Attack Detection Techniques" [Link](https://darkmarc.substack.com/p/ddos-attack-detection-techniques)
-- **[REF 7]** @khenry — "T-Pot Honeypots on AWS" [Link](https://khenry.substack.com/p/threat-intelligence-and-analysis)
-- **[REF 9]** @pythonandchill — "Protect Your API From Abuse" [Link](https://pythonandchill.substack.com/p/how-to-protect-your-api-from-abusive)
-- **[REF 11]** @elwalikarkoub — "Anomaly Detection in Wazuh" [Link](https://elwalikarkoub.substack.com/p/elevate-security-with-anomaly-detection)
-- **[REF 12]** @elwalikarkoub — "Discord & Wazuh Integration" [Link](https://elwalikarkoub.substack.com/p/discord-and-wazuh-integration)
-- **[REF 13]** @pocketflow — "FastAPI & WebSockets" [Link](https://pocketflow.substack.com/p/build-an-llm-web-app-in-python-from-b33)
+---
 
-### Docs Oficiais
-FastAPI | AbuseIPDB API | Cloudflare Radar API | MaxMind GeoLite2 | Cowrie | Wazuh | Three.js | Scapy | scikit-learn
+## Full Guide
 
-Referências detalhadas em [docs/REFERENCES.md](docs/REFERENCES.md).
+For a complete walkthrough of all features — WebSocket, REST endpoints with curl examples, Packet Sniffer, Honeypot integration, ML training, and Docker — see [EXECUTION_GUIDE.txt](EXECUTION_GUIDE.txt).
 
-## Licença
-MIT — Uso educacional. Nunca execute em redes de terceiros sem autorização.
+---
+
+## Testing
+
+```bash
+# Backend — 185 tests
+cd backend
+pytest tests/ -v
+
+# Frontend — 17 tests
+cd frontend/app
+npm test
+```
+
+---
+
+## Known Warnings
+
+**`InconsistentVersionWarning` on startup (cosmetic — safe to ignore)**
+
+```
+InconsistentVersionWarning: Trying to unpickle estimator RandomForestClassifier
+from version 1.8.0 when using version 1.6.1.
+```
+
+The bundled CIC-DDoS2019 model files were serialized with scikit-learn 1.8.0.
+The project pins `scikit-learn==1.6.1`, which is fully compatible at runtime — the warning is cosmetic and does not affect accuracy or functionality.
+
+To suppress it entirely, retrain the models locally after installing the requirements:
+
+```bash
+cd backend
+python train_cic_model.py --data <path-to-cic-ddos2019.csv> --binary
+python train_cic_model.py --data <path-to-cic-ddos2019.csv>
+```
+
+The pre-trained models are provided so the project runs out of the box without the dataset.
+
+---
+
+## Project Structure
+
+```
+ddos-attack-map/
+├── backend/
+│   ├── main.py                 # FastAPI server, WebSocket, pipeline orchestration
+│   ├── abuseipdb_client.py     # IP reputation with cache and rate limiting
+│   ├── geolocation.py          # IP → coordinates (GeoLite2 + simulated fallback)
+│   ├── cloudflare_radar.py     # DDoS data from Cloudflare + realistic simulation
+│   ├── database.py             # SQLite persistence, analytics, CSV export
+│   ├── threat_classifier.py    # 3-tier ML: CIC models → IP classifier → rules
+│   └── train_cic_model.py      # Train Random Forest on CIC-DDoS2019 dataset
+├── frontend/app/
+│   ├── src/
+│   │   ├── DDoSMap.tsx         # Main component: 3D globe + SOC dashboard
+│   │   ├── ErrorBoundary.tsx   # React error boundary with fallback UI
+│   │   ├── App.tsx             # Root component
+│   │   └── main.tsx            # Entry point
+│   ├── tsconfig.json
+│   └── vite.config.ts
+├── honeypot/
+│   └── honeypot_feed.py        # Cowrie SSH honeypot log monitor
+├── sniffer/
+│   └── packet_sniffer.py       # Scapy packet capture and DDoS detection
+├── docs/
+│   ├── DATABASE_SCHEMA.md      # SQLite schema reference
+│   ├── TROUBLESHOOTING.md      # Common issues and solutions
+│   └── REFERENCES.md           # 14 academic and technical references
+├── deploy/
+│   ├── nginx.conf              # Reverse proxy config
+│   └── README.md               # Deployment guide
+├── Dockerfile.backend
+├── Dockerfile.frontend
+├── docker-compose.yml
+├── requirements.txt
+└── .env.example
+```
+
+---
+
+## References
+
+### Academic / Dataset
+- Sharafaldin, I., Lashkari, A. H., Hakak, S., & Ghorbani, A. A. (2019). *Developing Realistic Distributed Denial of Service Attack Dataset*. IEEE International Conference on Big Data. — [CIC-DDoS2019 Dataset](https://www.unb.ca/cic/datasets/ddos-2019.html)
+
+### Technical Articles
+- [@vishnurg](https://medium.com/@vishnurg) — Turning Raw IP Data into a Global Cyber Threat Map
+- [@onmouse0ver](https://medium.com/@onmouse0ver) — Automate Threat Analysis with AbuseIPDB
+- [@darkmarc](https://darkmarc.substack.com) — DDoS Attack Detection Techniques
+- [@nayangoel](https://medium.com/@nayangoel) — ML in Cybersecurity: Beyond the Hype
+- [@genrunic](https://medium.com/@genrunic) — DDoS Detection Using Python Scapy
+- [@pythonandchill](https://pythonandchill.substack.com) — Protect Your API From Abuse
+- [@pocketflow](https://pocketflow.substack.com) — FastAPI & WebSockets
+
+Full reference list: [docs/REFERENCES.md](docs/REFERENCES.md)
+
+---
+
+## Visual Inspiration
+
+- [Kaspersky Cyberthreat Real-time Map](https://cybermap.kaspersky.com)
+- [Digital Attack Map](https://www.digitalattackmap.com) (Google + Arbor Networks)
+
+
+---
+
+## License
+
+MIT — Educational use only. Never run on third-party networks without authorization.

@@ -1,4 +1,3 @@
-# REFERÊNCIAS: [REF 4] @aakrsht - Cowrie+Splunk | [REF 5] @ayodeledavid123 - Cowrie Dashboard | [REF 6] @pedrinazzim - Log Analysis | [REF 7] @khenry (Substack) - T-Pot AWS
 """
 =============================================================================
   MÓDULO: Honeypot Feed (Cowrie SSH/Telnet)
@@ -38,7 +37,6 @@ logging.basicConfig(
 logger = logging.getLogger("honeypot-feed")
 
 
-# ─── Tipos de eventos do Cowrie ────────────────────────────────────
 COWRIE_EVENTS = {
     "cowrie.login.failed": {
         "attack_type": "SSH Brute Force",
@@ -87,9 +85,9 @@ class HoneypotFeed:
     def __init__(self, log_path: str, api_url: str = "http://localhost:8000"):
         self.log_path = log_path
         self.api_url = api_url
-        self.ip_counter = Counter()          # Contagem de tentativas por IP
-        self.credential_counter = Counter()  # Credenciais mais usadas
-        self.session_tracker = {}            # Sessões ativas
+        self.ip_counter = Counter()
+        self.credential_counter = Counter()
+        self.session_tracker = {}
         self.total_events = 0
         self.total_sent = 0
 
@@ -121,7 +119,6 @@ class HoneypotFeed:
         logger.info("Monitorando log em tempo real...")
 
         with open(self.log_path, "r") as f:
-            # Vai para o final do arquivo (ignora histórico)
             f.seek(0, 2)
             logger.info("Posicionado no final do log. Aguardando novos eventos...")
 
@@ -144,7 +141,6 @@ class HoneypotFeed:
         if not event_id or not src_ip:
             return
 
-        # Verificar se é um evento que nos interessa
         event_meta = COWRIE_EVENTS.get(event_id)
         if not event_meta:
             return
@@ -152,17 +148,14 @@ class HoneypotFeed:
         self.total_events += 1
         self.ip_counter[src_ip] += 1
 
-        # Rastrear credenciais (para login.failed e login.success)
         username = event.get("username", "")
         password = event.get("password", "")
         if username:
             self.credential_counter[f"{username}:{password}"] += 1
 
-        # ─── Determinar severidade dinâmica ────────────────────────
         base_severity = event_meta["severity_base"]
         attempt_count = self.ip_counter[src_ip]
 
-        # Escalar severidade baseado em tentativas repetidas
         if attempt_count > 50:
             severity = "critical"
         elif attempt_count > 20:
@@ -172,20 +165,19 @@ class HoneypotFeed:
         else:
             severity = base_severity
 
-        # ─── Montar payload para o Attack Map ──────────────────────
         attack_data = {
             "source_ip": src_ip,
             "target_ip": event.get("dst_ip", "127.0.0.1"),
             "attack_type": event_meta["attack_type"],
             "port": event.get("dst_port", 22),
             "protocol": "TCP",
-            "bandwidth_gbps": 0.01 * attempt_count,  # Escala com tentativas
+            "bandwidth_gbps": 0.01 * attempt_count,
             "severity_override": severity,
             "honeypot_data": {
                 "event_id": event_id,
                 "session": event.get("session", ""),
                 "username": username,
-                "password": "***" if password else "",  # Não transmite senhas reais
+                "password": "***" if password else "",
                 "attempt_count": attempt_count,
                 "timestamp": event.get("timestamp", datetime.utcnow().isoformat()),
                 "src_port": event.get("src_port", 0),
@@ -193,17 +185,14 @@ class HoneypotFeed:
             }
         }
 
-        # Adicionar dados extras para eventos específicos
         if event_id == "cowrie.command.input":
             attack_data["honeypot_data"]["command"] = event.get("input", "")[:200]
         elif event_id == "cowrie.session.file_download":
             attack_data["honeypot_data"]["url"] = event.get("url", "")
             attack_data["honeypot_data"]["sha256"] = event.get("shasum", "")
 
-        # ─── Enviar para o Attack Map ──────────────────────────────
         await self._send_to_api(attack_data)
 
-        # ─── Log local ─────────────────────────────────────────────
         icon = {
             "critical": "🔴",
             "high": "🟠",
@@ -263,8 +252,6 @@ class HoneypotFeed:
         print("=" * 60)
 
 
-# ─── Script de teste (gera eventos simulados) ─────────────────────
-
 async def generate_test_events(output_path: str = None):
     if output_path is None:
         import tempfile
@@ -294,7 +281,6 @@ async def generate_test_events(output_path: str = None):
             username = random.choice(usernames)
             password = random.choice(passwords)
 
-            # Evento de login falhado
             event = {
                 "eventid": "cowrie.login.failed",
                 "src_ip": ip,
@@ -311,12 +297,10 @@ async def generate_test_events(output_path: str = None):
             f.write(json.dumps(event) + "\n")
             f.flush()
 
-            # Ocasionalmente gera login bem-sucedido
             if random.random() < 0.05:
                 success_event = {**event, "eventid": "cowrie.login.success"}
                 f.write(json.dumps(success_event) + "\n")
 
-                # Seguido de comando
                 cmd_event = {
                     **event,
                     "eventid": "cowrie.command.input",
@@ -334,8 +318,6 @@ async def generate_test_events(output_path: str = None):
 
             await asyncio.sleep(random.uniform(0.5, 3.0))
 
-
-# ─── Main ──────────────────────────────────────────────────────────
 
 async def main():
     parser = argparse.ArgumentParser(description="Honeypot Feed - Monitor de Cowrie")
@@ -363,16 +345,13 @@ async def main():
     args = parser.parse_args()
 
     if args.test:
-        # Modo de teste: gera eventos simulados E os monitora
         import tempfile
         test_log = args.test_log or os.path.join(tempfile.gettempdir(), "cowrie_test.json")
         logger.info("Modo de teste ativado!")
 
-        # Inicia gerador em background
         asyncio.create_task(generate_test_events(test_log))
-        await asyncio.sleep(1)  # Espera o primeiro evento
+        await asyncio.sleep(1)
 
-        # Monitora o log de teste
         feed = HoneypotFeed(log_path=test_log, api_url=args.api)
         try:
             await feed.start()

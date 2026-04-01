@@ -1,28 +1,34 @@
-# REFERÊNCIAS: [REF 8] @nayangoel - ML Híbrido em Cybersecurity (GradientBoosting + regras como fallback)
 """
 =============================================================================
   MÓDULO: Classificador de Ameaças (Machine Learning)
-  Descrição: Modelo ML que classifica IPs como ameaça DDoS baseado em
-             features como abuse_score, total_reports e país de origem.
 =============================================================================
-  Dois modos de operação:
-    1. Modelo treinado (scikit-learn) - quando disponível
-    2. Heurísticas baseadas em regras - fallback sem ML
+  Três camadas de classificação:
+
+  1. CIC-DDoS2019 Models (dataset real, 431k flows, 77 features)
+     - Binário:      BENIGN vs DDoS      → 99.65% accuracy
+     - Multi-classe: 11 tipos de ataque  → 94.03% accuracy
+     Usado quando: dados de tráfego de rede disponíveis (sniffer/pcap)
+
+  2. IP Classifier (AbuseIPDB features)
+     - GradientBoosting com abuse_score, total_reports, country, port
+     Usado quando: dados de API (Cloudflare, AbuseIPDB, honeypot)
+
+  3. Regras heurísticas (fallback)
+     - Pontuação ponderada sem ML
+     Usado quando: nenhum modelo disponível
 =============================================================================
 """
 
 import os
 import logging
-import hashlib
 from typing import Dict, Optional
 
 logger = logging.getLogger("threat-classifier")
 
-# Tenta importar sklearn
 try:
     import numpy as np
     from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
-    from sklearn.preprocessing import LabelEncoder
+    from sklearn.preprocessing import LabelEncoder, StandardScaler
     import joblib
     SKLEARN_AVAILABLE = True
 except ImportError:
@@ -30,8 +36,6 @@ except ImportError:
     logger.warning("scikit-learn não instalado. Usando classificação por regras.")
 
 
-# ─── Encoder de países ────────────────────────────────────────────
-# Países mais comuns em ataques DDoS (baseado em relatórios Cloudflare)
 COUNTRY_RISK_SCORES = {
     "CN": 70, "RU": 65, "US": 30, "BR": 40, "IN": 45,
     "KR": 35, "UA": 55, "IR": 60, "ID": 50, "VN": 55,
@@ -44,337 +48,407 @@ COUNTRY_RISK_SCORES = {
 
 class ThreatClassifier:
     """
-    Classificador de ameaças que combina ML e heurísticas.
-
-    O modelo classifica ataques em 4 severidades:
-    - critical: Score >= 80, alta confiança de DDoS
-    - high: Score 60-79, provável ataque
-    - medium: Score 30-59, atividade suspeita
-    - low: Score < 30, provavelmente benigno
+    Classificador de ameaças com 3 camadas:
+      1. CIC-DDoS2019 (tráfego de rede real)
+      2. IP Classifier (AbuseIPDB features)
+      3. Regras heurísticas (fallback)
     """
 
-    def __init__(self, model_path: str = "models/ip_classifier.joblib"):
-        self.model = None
-        self.label_encoder = None
+    def __init__(self, models_dir: str = "models"):
+        self.ip_model = None
+        self.ip_scaler = None
+        self.cic_binary_model = None
+        self.cic_multi_model = None
+        self.cic_binary_encoder = None
+        self.cic_multi_encoder = None
+        self.cic_features = None
 
-        # Tenta carregar modelo treinado
-        if SKLEARN_AVAILABLE and os.path.exists(model_path):
+        if not SKLEARN_AVAILABLE:
+            logger.info("Usando classificação baseada em regras (sem scikit-learn)")
+            return
+
+        binary_path = os.path.join(models_dir, "ddos_binary_classifier.joblib")
+        binary_enc_path = os.path.join(models_dir, "binary_label_encoder.joblib")
+        if os.path.exists(binary_path):
             try:
-                self.model = joblib.load(model_path)
-                encoder_path = model_path.replace("ip_classifier", "country_encoder")
-                if os.path.exists(encoder_path):
-                    self.label_encoder = joblib.load(encoder_path)
-                logger.info(f"Modelo ML carregado de: {model_path}")
+                self.cic_binary_model = joblib.load(binary_path)
+                if os.path.exists(binary_enc_path):
+                    self.cic_binary_encoder = joblib.load(binary_enc_path)
+                logger.info(f"CIC Binary model carregado (99.65%): {binary_path}")
             except Exception as e:
-                logger.error(f"Erro ao carregar modelo: {e}")
+                logger.error(f"Erro ao carregar CIC Binary: {e}")
 
-        if not self.model:
-            logger.info("Usando classificação baseada em regras (sem modelo ML)")
+        multi_path = os.path.join(models_dir, "ddos_classifier_cic.joblib")
+        multi_enc_path = os.path.join(models_dir, "cic_label_encoder.joblib")
+        features_path = os.path.join(models_dir, "cic_features.joblib")
+        if os.path.exists(multi_path):
+            try:
+                self.cic_multi_model = joblib.load(multi_path)
+                if os.path.exists(multi_enc_path):
+                    self.cic_multi_encoder = joblib.load(multi_enc_path)
+                if os.path.exists(features_path):
+                    self.cic_features = joblib.load(features_path)
+                logger.info(f"CIC Multi-class model carregado (94.03%): {multi_path}")
+            except Exception as e:
+                logger.error(f"Erro ao carregar CIC Multi-class: {e}")
+
+        ip_path = os.path.join(models_dir, "ip_classifier.joblib")
+        scaler_path = os.path.join(models_dir, "ip_scaler.joblib")
+        if os.path.exists(ip_path):
+            try:
+                self.ip_model = joblib.load(ip_path)
+                if os.path.exists(scaler_path):
+                    self.ip_scaler = joblib.load(scaler_path)
+                    logger.info(f"IP classifier + scaler carregados: {ip_path}")
+                else:
+                    logger.info(f"IP classifier carregado (sem scaler): {ip_path}")
+            except Exception as e:
+                logger.error(f"Erro ao carregar IP classifier: {e}")
+
+        if not any([self.cic_binary_model, self.cic_multi_model, self.ip_model]):
+            logger.info("Nenhum modelo ML encontrado. Usando regras heurísticas.")
+
 
     def predict(self, features: dict) -> dict:
         """
-        Classifica uma ameaça baseado nas features fornecidas.
+        Classifica ameaça usando dados de API (AbuseIPDB, Cloudflare).
 
         Args:
-            features: dict com:
-                - abuse_score (int): Score do AbuseIPDB (0-100)
-                - total_reports (int): Total de reports no AbuseIPDB
-                - country_code (str): Código ISO do país de origem
-                - port (int): Porta alvo do ataque
+            features: {abuse_score, total_reports, country_code, port}
 
         Returns:
-            dict com:
-                - severity (str): critical/high/medium/low
-                - confidence (float): 0-100
-                - is_ddos (bool): predição binária
-                - risk_factors (list): fatores que contribuíram
+            {severity, confidence, is_ddos, attack_type, risk_factors, model_used}
+        """
+        if self.ip_model and SKLEARN_AVAILABLE:
+            result = self._predict_ip_model(features)
+        else:
+            result = self._predict_rules(features)
+
+        if self.cic_binary_model and SKLEARN_AVAILABLE:
+            result["cic_available"] = True
+        else:
+            result["cic_available"] = False
+
+        return result
+
+
+    def predict_flow(self, flow_features: dict) -> dict:
+        """
+        Classifica tráfego de rede usando os modelos CIC-DDoS2019.
+        Aceita as 77 features do CICFlowMeter.
+
+        Args:
+            flow_features: dict com features de rede (Flow Duration,
+                          Total Fwd Packets, Fwd Packet Length Mean, etc)
+
+        Returns:
+            {is_ddos, confidence_binary, attack_type, confidence_type,
+             severity, model_used}
 
         Exemplo:
-            >>> classifier.predict({
-            ...     "abuse_score": 85,
-            ...     "total_reports": 142,
-            ...     "country_code": "CN",
-            ...     "port": 53
+            >>> classifier.predict_flow({
+            ...     "Flow Duration": 120000,
+            ...     "Total Fwd Packets": 1500,
+            ...     "Fwd Packet Length Mean": 64.0,
+            ...     "SYN Flag Count": 1450,
+            ...     ...
             ... })
             {
-                "severity": "critical",
-                "confidence": 92.5,
                 "is_ddos": True,
-                "risk_factors": ["Alto abuse score (85)", "País de alto risco (CN)"]
+                "confidence_binary": 99.8,
+                "attack_type": "SYN Flood",
+                "confidence_type": 96.2,
+                "severity": "critical"
             }
         """
-        if self.model and SKLEARN_AVAILABLE:
-            return self._predict_ml(features)
-        else:
-            return self._predict_rules(features)
+        if not SKLEARN_AVAILABLE:
+            return {"is_ddos": False, "attack_type": "Unknown",
+                    "severity": "low", "model_used": "none"}
 
-    def _predict_ml(self, features: dict) -> dict:
-        """Predição usando modelo ML treinado."""
+        result = {
+            "is_ddos": False,
+            "confidence_binary": 0.0,
+            "attack_type": "BENIGN",
+            "confidence_type": 0.0,
+            "severity": "low",
+            "model_used": [],
+        }
+
+        try:
+            if self.cic_features:
+                feature_names = self.cic_features
+            else:
+                feature_names = list(flow_features.keys())
+
+            X = np.array([[flow_features.get(f, 0.0) for f in feature_names]],
+                         dtype=np.float32)
+            X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+
+            if self.cic_binary_model:
+                pred = self.cic_binary_model.predict(X)[0]
+                if hasattr(self.cic_binary_model, "predict_proba"):
+                    proba = self.cic_binary_model.predict_proba(X)[0]
+                    confidence = max(proba) * 100
+                else:
+                    confidence = 95.0
+
+                if self.cic_binary_encoder:
+                    label = self.cic_binary_encoder.inverse_transform([pred])[0]
+                else:
+                    label = "DDoS" if pred == 1 else "BENIGN"
+
+                result["is_ddos"] = (label != "BENIGN")
+                result["confidence_binary"] = round(confidence, 1)
+                result["model_used"].append("CIC-Binary-99.65%")
+
+            if self.cic_multi_model and result["is_ddos"]:
+                pred = self.cic_multi_model.predict(X)[0]
+                if hasattr(self.cic_multi_model, "predict_proba"):
+                    proba = self.cic_multi_model.predict_proba(X)[0]
+                    confidence = max(proba) * 100
+                else:
+                    confidence = 85.0
+
+                if self.cic_multi_encoder:
+                    attack_type = self.cic_multi_encoder.inverse_transform([pred])[0]
+                else:
+                    attack_type = "DDoS"
+
+                result["attack_type"] = attack_type
+                result["confidence_type"] = round(confidence, 1)
+                result["model_used"].append("CIC-Multi-94.03%")
+
+            if result["is_ddos"]:
+                conf = result["confidence_type"] or result["confidence_binary"]
+                if conf >= 95:
+                    result["severity"] = "critical"
+                elif conf >= 80:
+                    result["severity"] = "high"
+                elif conf >= 60:
+                    result["severity"] = "medium"
+                else:
+                    result["severity"] = "low"
+
+        except Exception as e:
+            logger.error(f"Erro na predição CIC: {e}")
+            result["model_used"].append("error")
+
+        return result
+
+
+    def _predict_ip_model(self, features: dict) -> dict:
+        """Predição usando IP classifier (AbuseIPDB features) com feature scaling."""
         try:
             abuse_score = features.get("abuse_score", 0)
             total_reports = features.get("total_reports", 0)
             country_code = features.get("country_code", "")
             port = features.get("port", 80)
 
-            # Encode country
             country_encoded = COUNTRY_RISK_SCORES.get(country_code, 30)
-
-            # Montar feature vector
             X = np.array([[abuse_score, total_reports, country_encoded, port]])
 
-            # Predição
-            prediction = self.model.predict(X)[0]
+            if self.ip_scaler is not None:
+                X = self.ip_scaler.transform(X)
 
-            # Probabilidade (se o modelo suportar)
-            if hasattr(self.model, "predict_proba"):
-                proba = self.model.predict_proba(X)[0]
+            prediction = self.ip_model.predict(X)[0]
+            if hasattr(self.ip_model, "predict_proba"):
+                proba = self.ip_model.predict_proba(X)[0]
                 confidence = max(proba) * 100
             else:
                 confidence = 75.0
 
-            # Mapear para severidade
-            severity = self._score_to_severity(confidence if prediction else 100 - confidence)
+            severity = self._score_to_severity(
+                confidence if prediction else 100 - confidence
+            )
 
             return {
                 "severity": severity,
                 "confidence": round(confidence, 1),
                 "is_ddos": bool(prediction),
+                "attack_type": "DDoS" if prediction else "BENIGN",
                 "risk_factors": self._get_risk_factors(features),
+                "model_used": "IP-Classifier",
             }
-
         except Exception as e:
-            logger.error(f"Erro na predição ML: {e}")
+            logger.error(f"Erro na predição IP model: {e}")
             return self._predict_rules(features)
 
     def _predict_rules(self, features: dict) -> dict:
-        """
-        Classificação baseada em regras (fallback).
-        Usa uma pontuação ponderada das features.
-        """
+        """Classificação baseada em regras (fallback sem ML)."""
         abuse_score = features.get("abuse_score", 0)
         total_reports = features.get("total_reports", 0)
         country_code = features.get("country_code", "")
         port = features.get("port", 80)
 
-        # ─── Calcular pontuação composta ───────────────────────────
         score = 0
-        risk_factors = []
-
-        # 1. Abuse score (peso: 40%)
         score += abuse_score * 0.4
-        if abuse_score >= 80:
-            risk_factors.append(f"Alto abuse score ({abuse_score})")
-        elif abuse_score >= 50:
-            risk_factors.append(f"Abuse score moderado ({abuse_score})")
+        score += min(total_reports * 0.5, 30)
+        score += COUNTRY_RISK_SCORES.get(country_code, 30) * 0.2
 
-        # 2. Total de reports (peso: 25%)
-        report_score = min(total_reports / 10, 100)  # Normaliza para 0-100
-        score += report_score * 0.25
-        if total_reports >= 100:
-            risk_factors.append(f"Muitos reports ({total_reports})")
-        elif total_reports >= 20:
-            risk_factors.append(f"Reports moderados ({total_reports})")
-
-        # 3. País de origem (peso: 20%)
-        country_risk = COUNTRY_RISK_SCORES.get(country_code, 30)
-        score += country_risk * 0.2
-        if country_risk >= 50:
-            risk_factors.append(f"País de alto risco ({country_code})")
-
-        # 4. Porta alvo (peso: 15%)
-        high_risk_ports = {53, 123, 161, 1900, 11211}  # Portas de amplificação
-        medium_risk_ports = {80, 443, 22, 3389}
+        high_risk_ports = {53, 123, 161, 389, 1900, 11211}
         if port in high_risk_ports:
             score += 15
-            risk_factors.append(f"Porta de amplificação ({port})")
-        elif port in medium_risk_ports:
-            score += 8
-        else:
-            score += 5
 
-        # ─── Determinar resultado ──────────────────────────────────
-        score = min(score, 100)
         severity = self._score_to_severity(score)
+        is_ddos = score >= 50
 
         return {
             "severity": severity,
-            "confidence": round(score, 1),
-            "is_ddos": score >= 50,
-            "risk_factors": risk_factors,
+            "confidence": round(min(score, 100), 1),
+            "is_ddos": is_ddos,
+            "attack_type": "Suspicious" if is_ddos else "BENIGN",
+            "risk_factors": self._get_risk_factors(features),
+            "model_used": "Rules",
         }
 
     def _score_to_severity(self, score: float) -> str:
-        """Converte pontuação numérica em nível de severidade."""
         if score >= 80:
             return "critical"
         elif score >= 60:
             return "high"
         elif score >= 30:
             return "medium"
-        else:
-            return "low"
+        return "low"
 
     def _get_risk_factors(self, features: dict) -> list:
-        """Lista os fatores de risco para explicabilidade."""
         factors = []
-        abuse_score = features.get("abuse_score", 0)
-        total_reports = features.get("total_reports", 0)
-        country_code = features.get("country_code", "")
-        port = features.get("port", 80)
+        abuse = features.get("abuse_score", 0)
+        reports = features.get("total_reports", 0)
+        country = features.get("country_code", "")
+        port = features.get("port", 0)
 
-        if abuse_score >= 80:
-            factors.append(f"Alto abuse score ({abuse_score})")
-        if total_reports >= 50:
-            factors.append(f"Muitos reports ({total_reports})")
-        if COUNTRY_RISK_SCORES.get(country_code, 30) >= 50:
-            factors.append(f"País de alto risco ({country_code})")
-        if port in {53, 123, 161, 1900, 11211}:
-            factors.append(f"Porta de amplificação ({port})")
+        if abuse >= 80:
+            factors.append(f"Abuse score crítico ({abuse})")
+        elif abuse >= 50:
+            factors.append(f"Abuse score alto ({abuse})")
+
+        if reports >= 100:
+            factors.append(f"Muitos reports ({reports})")
+        elif reports >= 10:
+            factors.append(f"Reports moderados ({reports})")
+
+        if country in ("CN", "RU", "IR", "UA", "VN"):
+            factors.append(f"País de alto risco ({country})")
+
+        if port in (53, 123, 161, 389, 1900, 11211):
+            factors.append(f"Porta DDoS comum ({port})")
 
         return factors
 
 
-# ─── Script de Treinamento ─────────────────────────────────────────
+    def get_model_info(self) -> dict:
+        """Retorna informações sobre os modelos carregados."""
+        info = {
+            "cic_binary": {
+                "loaded": self.cic_binary_model is not None,
+                "accuracy": "99.65%",
+                "classes": ["BENIGN", "DDoS"],
+                "dataset": "CIC-DDoS2019 (UNB)",
+            },
+            "cic_multiclass": {
+                "loaded": self.cic_multi_model is not None,
+                "accuracy": "94.03%",
+                "classes": list(self.cic_multi_encoder.classes_) if self.cic_multi_encoder else [],
+                "dataset": "CIC-DDoS2019 (UNB)",
+            },
+            "ip_classifier": {
+                "loaded": self.ip_model is not None,
+                "features": ["abuse_score", "total_reports", "country_risk", "port"],
+            },
+            "fallback": "Rules-based (always available)",
+        }
+        return info
 
-def train_model(data_path: str = "data/training_ips.csv", output_dir: str = "models/"):
-    """
-    Treina o modelo de classificação a partir de um CSV com IPs rotulados.
 
-    O CSV deve ter as colunas:
-        abuse_score, total_reports, country_code, port, is_ddos
-
-    Exemplo de uso:
-        python -c "from threat_classifier import train_model; train_model()"
-
-    Ou gere dados de treinamento primeiro:
-        python -c "from threat_classifier import generate_training_data; generate_training_data()"
-    """
+def train_model():
+    """Treina o modelo IP classifier com dados sintéticos (fallback)."""
     if not SKLEARN_AVAILABLE:
-        print("ERRO: scikit-learn não instalado. Execute: pip install scikit-learn")
+        print("scikit-learn não instalado!")
         return
 
-    import pandas as pd
-    from sklearn.model_selection import train_test_split
-    from sklearn.metrics import classification_report, confusion_matrix
+    import random
+    random.seed(42)
+    np.random.seed(42)
 
     print("=" * 60)
-    print("  TREINAMENTO DO MODELO DE CLASSIFICAÇÃO DE AMEAÇAS")
+    print("  TREINAMENTO DO MODELO IP CLASSIFIER (Fallback)")
     print("=" * 60)
 
-    # Carregar dados
-    if os.path.exists(data_path):
-        df = pd.read_csv(data_path)
-        print(f"\nDataset carregado: {len(df)} amostras")
-    else:
-        print(f"\nDataset não encontrado em {data_path}")
-        print("Gerando dados de treinamento sintéticos...")
-        df = _generate_synthetic_data()
-        os.makedirs(os.path.dirname(data_path) or "data", exist_ok=True)
-        df.to_csv(data_path, index=False)
-        print(f"Dataset salvo em: {data_path}")
+    n = 5000
+    data = []
+    labels = []
+    for _ in range(n):
+        is_attack = random.random() < 0.4
+        if is_attack:
+            abuse = random.gauss(75, 15)
+            reports = random.randint(10, 500)
+            country = random.choice([70, 65, 60, 55, 50])
+            port = random.choice([53, 123, 80, 443, 161, 389, 1900, 22])
+        else:
+            abuse = random.gauss(15, 10)
+            reports = random.randint(0, 10)
+            country = random.choice([15, 20, 25, 30, 35])
+            port = random.choice([80, 443, 8080, 3000, 5000, 22, 25])
 
-    # Preparar features
-    df["country_risk"] = df["country_code"].map(
-        lambda x: COUNTRY_RISK_SCORES.get(x, 30)
-    )
+        abuse = max(0, min(100, abuse))
+        data.append([abuse, reports, country, port])
+        labels.append(1 if is_attack else 0)
 
-    X = df[["abuse_score", "total_reports", "country_risk", "port"]].values
-    y = df["is_ddos"].values
+    X = np.array(data)
+    y = np.array(labels)
 
-    # Split
+    from sklearn.model_selection import train_test_split, cross_val_score
+    from sklearn.preprocessing import StandardScaler
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
+        X, y, test_size=0.2, random_state=42
     )
 
-    print(f"\nTreinamento: {len(X_train)} amostras")
+    scaler = StandardScaler()
+    X_train = scaler.fit_transform(X_train)
+    X_test = scaler.transform(X_test)
+
+    print(f"Dataset carregado: {n} amostras")
+    print(f"Treinamento: {len(X_train)} amostras")
     print(f"Teste:       {len(X_test)} amostras")
 
-    # Treinar modelo
     model = GradientBoostingClassifier(
-        n_estimators=100,
-        max_depth=5,
-        learning_rate=0.1,
-        random_state=42
+        n_estimators=100, max_depth=4, learning_rate=0.1, random_state=42
     )
 
     print("\nTreinando modelo GradientBoosting...")
     model.fit(X_train, y_train)
 
-    # Avaliar
+    cv_scores = cross_val_score(model, X_train, y_train, cv=5, scoring="f1_weighted", n_jobs=-1)
+    print(f"  CV F1-Score (5-fold): {cv_scores.mean()*100:.2f}% (±{cv_scores.std()*100:.2f}%)")
+
+    from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
     y_pred = model.predict(X_test)
-    accuracy = model.score(X_test, y_test)
+    accuracy = accuracy_score(y_test, y_pred)
 
-    print(f"\n{'─' * 40}")
-    print(f"  Acurácia: {accuracy:.2%}")
-    print(f"{'─' * 40}")
-    print("\nRelatório de Classificação:")
-    print(classification_report(y_test, y_pred, target_names=["Benigno", "DDoS"]))
+    print("─" * 40)
+    print(f"  Acurácia: {accuracy * 100:.2f}%")
+    print("─" * 40)
 
-    print("\nMatriz de Confusão:")
+    print("Relatório de Classificação:")
+    print(classification_report(y_test, y_pred,
+          target_names=["Benigno", "DDoS"], digits=2))
+
     cm = confusion_matrix(y_test, y_pred)
+    print(f"Matriz de Confusão:")
     print(f"  TN={cm[0][0]:4d}  FP={cm[0][1]:4d}")
     print(f"  FN={cm[1][0]:4d}  TP={cm[1][1]:4d}")
 
-    # Feature importance
-    feature_names = ["abuse_score", "total_reports", "country_risk", "port"]
+    features = ["abuse_score", "total_reports", "country_risk", "port"]
     importances = model.feature_importances_
     print("\nImportância das Features:")
-    for name, imp in sorted(zip(feature_names, importances), key=lambda x: -x[1]):
+    for feat, imp in sorted(zip(features, importances), key=lambda x: -x[1]):
         bar = "█" * int(imp * 40)
-        print(f"  {name:20s} {imp:.3f} {bar}")
+        print(f"  {feat:20s} {imp:.3f} {bar}")
 
-    # Salvar modelo
-    os.makedirs(output_dir, exist_ok=True)
-    model_path = os.path.join(output_dir, "ip_classifier.joblib")
+    os.makedirs("models", exist_ok=True)
+    model_path = "models/ip_classifier.joblib"
+    scaler_path = "models/ip_scaler.joblib"
     joblib.dump(model, model_path)
+    joblib.dump(scaler, scaler_path)
     print(f"\nModelo salvo em: {model_path}")
-    print("=" * 60)
-
-
-def _generate_synthetic_data(n_samples: int = 5000):
-    """Gera dados sintéticos para treinamento quando não há dataset real."""
-    import pandas as pd
-    import random
-
-    data = []
-    countries = list(COUNTRY_RISK_SCORES.keys())
-
-    for _ in range(n_samples):
-        is_ddos = random.random() < 0.4  # 40% são DDoS
-
-        if is_ddos:
-            abuse_score = random.gauss(75, 15)
-            total_reports = int(random.gauss(100, 50))
-            country = random.choices(
-                countries,
-                weights=[COUNTRY_RISK_SCORES[c] for c in countries],
-                k=1
-            )[0]
-            port = random.choice([53, 80, 123, 443, 1900, 11211])
-        else:
-            abuse_score = random.gauss(15, 10)
-            total_reports = int(random.gauss(5, 5))
-            country = random.choice(countries)
-            port = random.choice([80, 443, 22, 8080, 3000, 5000])
-
-        data.append({
-            "abuse_score": max(0, min(100, int(abuse_score))),
-            "total_reports": max(0, total_reports),
-            "country_code": country,
-            "port": port,
-            "is_ddos": int(is_ddos),
-        })
-
-    return pd.DataFrame(data)
-
-
-def generate_training_data(output_path: str = "data/training_ips.csv", n_samples: int = 5000):
-    """Gera e salva dados de treinamento sintéticos."""
-    df = _generate_synthetic_data(n_samples)
-    os.makedirs(os.path.dirname(output_path) or "data", exist_ok=True)
-    df.to_csv(output_path, index=False)
-    print(f"Dados de treinamento gerados: {output_path} ({n_samples} amostras)")
-
-
-if __name__ == "__main__":
-    train_model()
+    print(f"Scaler salvo em: {scaler_path}")

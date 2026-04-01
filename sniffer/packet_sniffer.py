@@ -1,4 +1,3 @@
-# REFERÊNCIAS: [REF 3] @darkmarc (Substack) - Activity Profiling para detecção DDoS | [REF 10] @genrunic - DDoS Detection com Scapy
 """
 =============================================================================
   MÓDULO: Packet Sniffer com Detecção de DDoS
@@ -32,7 +31,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("packet-sniffer")
 
-# Tenta importar scapy
 try:
     from scapy.all import sniff, IP, TCP, UDP, ICMP, DNS, Raw, wrpcap
     SCAPY_AVAILABLE = True
@@ -65,8 +63,8 @@ class PacketSniffer:
         self,
         interface: str = None,
         api_url: str = "http://localhost:8000",
-        threshold_pps: int = 100,     # Pacotes por segundo para alerta
-        threshold_syn: int = 50,       # SYN por segundo para alerta
+        threshold_pps: int = 100,
+        threshold_syn: int = 50,
         pcap_dir: str = "captures",
     ):
         self.interface = interface
@@ -76,14 +74,12 @@ class PacketSniffer:
         self.pcap_dir = pcap_dir
         self.running = True
 
-        # Contadores por IP (janela deslizante de 10s)
-        self.ip_packets = defaultdict(list)      # {ip: [timestamps]}
-        self.ip_syn = defaultdict(list)           # SYN packets
-        self.ip_udp = defaultdict(list)            # UDP packets
-        self.ip_icmp = defaultdict(list)           # ICMP packets
-        self.ip_dns_responses = defaultdict(list)  # DNS response sizes
+        self.ip_packets = defaultdict(list)
+        self.ip_syn = defaultdict(list)
+        self.ip_udp = defaultdict(list)
+        self.ip_icmp = defaultdict(list)
+        self.ip_dns_responses = defaultdict(list)
 
-        # Estatísticas globais
         self.stats = {
             "total_packets": 0,
             "tcp_packets": 0,
@@ -95,14 +91,24 @@ class PacketSniffer:
             "start_time": datetime.utcnow(),
         }
 
-        # Buffer de pacotes suspeitos para PCAP
         self.suspicious_packets = []
 
-        # Alertas ativos (para não duplicar)
         self.active_alerts: Dict[str, datetime] = {}
-        self.alert_cooldown = 30  # segundos entre alertas do mesmo IP
+        self.alert_cooldown = 30
 
         os.makedirs(pcap_dir, exist_ok=True)
+
+    @staticmethod
+    def _has_privileges() -> bool:
+        """Verifica privilégios elevados (root no Linux/macOS, Admin no Windows)."""
+        try:
+            return os.geteuid() == 0
+        except AttributeError:
+            try:
+                import ctypes
+                return ctypes.windll.shell32.IsUserAnAdmin() != 0
+            except Exception:
+                return False
 
     def start(self):
         """Inicia a captura de pacotes."""
@@ -110,11 +116,11 @@ class PacketSniffer:
             logger.error("Scapy não disponível. Abortando.")
             return
 
-        # Verificar permissões
-        if os.geteuid() != 0:
+        if not self._has_privileges():
             logger.error(
-                "Este script precisa de permissão root para capturar pacotes.\n"
-                "Execute com: sudo python packet_sniffer.py"
+                "Este script precisa de permissões elevadas para capturar pacotes.\n"
+                "Linux/macOS: sudo python packet_sniffer.py\n"
+                "Windows:     Execute o terminal como Administrador"
             )
             return
 
@@ -129,7 +135,6 @@ class PacketSniffer:
         logger.info("=" * 60)
         logger.info("Capturando pacotes... (Ctrl+C para parar)")
 
-        # Handler para Ctrl+C
         signal.signal(signal.SIGINT, self._signal_handler)
 
         try:
@@ -161,17 +166,14 @@ class PacketSniffer:
         self.stats["total_packets"] += 1
         self.stats["unique_sources"].add(src_ip)
 
-        # Registrar pacote
         self.ip_packets[src_ip].append(now)
 
-        # ─── Análise por protocolo ─────────────────────────────────
 
         if packet.haslayer(TCP):
             self.stats["tcp_packets"] += 1
             tcp = packet[TCP]
 
-            # Detectar SYN Flood (flag SYN sem ACK)
-            if tcp.flags == "S":  # SYN only
+            if tcp.flags == "S":
                 self.ip_syn[src_ip].append(now)
                 self._check_syn_flood(src_ip, dst_ip, packet)
 
@@ -179,14 +181,12 @@ class PacketSniffer:
             self.stats["udp_packets"] += 1
             self.ip_udp[src_ip].append(now)
 
-            # Detectar DNS Amplification
             if packet.haslayer(DNS):
                 self.stats["dns_packets"] += 1
                 dns_size = len(packet[DNS])
                 self.ip_dns_responses[src_ip].append((now, dns_size))
                 self._check_dns_amplification(src_ip, dst_ip, dns_size, packet)
 
-            # Detectar UDP Flood geral
             self._check_udp_flood(src_ip, dst_ip, packet)
 
         elif packet.haslayer(ICMP):
@@ -194,10 +194,8 @@ class PacketSniffer:
             self.ip_icmp[src_ip].append(now)
             self._check_icmp_flood(src_ip, dst_ip, packet)
 
-        # Verificar rate geral
         self._check_rate(src_ip, dst_ip, packet)
 
-        # Limpeza periódica (a cada 1000 pacotes)
         if self.stats["total_packets"] % 1000 == 0:
             self._cleanup_old_data(now)
 
@@ -207,7 +205,7 @@ class PacketSniffer:
         window = [t for t in self.ip_syn[src_ip] if now - t < 10]
         self.ip_syn[src_ip] = window
 
-        syn_rate = len(window) / 10  # SYN por segundo
+        syn_rate = len(window) / 10
 
         if syn_rate > self.threshold_syn:
             self._raise_alert(
@@ -266,7 +264,7 @@ class PacketSniffer:
 
         if len(recent) > 20:
             avg_size = sum(s for _, s in recent) / len(recent)
-            if avg_size > 512:  # Respostas maiores que query normal
+            if avg_size > 512:
                 self._raise_alert(
                     src_ip=src_ip,
                     dst_ip=dst_ip,
@@ -301,7 +299,6 @@ class PacketSniffer:
         now = datetime.utcnow()
         alert_key = f"{src_ip}:{attack_type}"
 
-        # Cooldown para não spammar alertas do mesmo IP/tipo
         if alert_key in self.active_alerts:
             if (now - self.active_alerts[alert_key]).seconds < self.alert_cooldown:
                 return
@@ -309,12 +306,10 @@ class PacketSniffer:
         self.active_alerts[alert_key] = now
         self.stats["alerts"] += 1
 
-        # Salvar pacote suspeito
         self.suspicious_packets.append(packet)
         if len(self.suspicious_packets) >= 100:
             self._save_pcap()
 
-        # Log colorido
         colors = {"critical": "\033[91m", "high": "\033[93m", "medium": "\033[33m", "low": "\033[32m"}
         reset = "\033[0m"
         color = colors.get(severity, "")
@@ -327,14 +322,13 @@ class PacketSniffer:
             f"  Detalhe: {details}"
         )
 
-        # Enviar para o Attack Map (assíncrono)
         try:
             import aiohttp
             asyncio.get_event_loop().create_task(
                 self._send_alert(src_ip, dst_ip, attack_type, severity, rate)
             )
         except RuntimeError:
-            pass  # Sem event loop (modo síncrono)
+            pass
 
     async def _send_alert(self, src_ip, dst_ip, attack_type, severity, rate):
         """Envia alerta para o Attack Map via API."""
@@ -378,7 +372,7 @@ class PacketSniffer:
 
     def _cleanup_old_data(self, now: float):
         """Remove dados antigos dos contadores."""
-        cutoff = now - 30  # Mantém apenas 30 segundos
+        cutoff = now - 30
         for ip_dict in [self.ip_packets, self.ip_syn, self.ip_udp, self.ip_icmp]:
             for ip in list(ip_dict.keys()):
                 ip_dict[ip] = [t for t in ip_dict[ip] if t > cutoff]
@@ -410,8 +404,6 @@ class PacketSniffer:
         print(f"  PCAPs salvos:    {self.pcap_dir}/")
         print("=" * 60)
 
-
-# ─── Main ──────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(

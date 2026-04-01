@@ -1,4 +1,3 @@
-# REFERÊNCIAS: [REF 14] @sagar9225 - Threat Intel Aggregator (persistência de dados correlacionados)
 """
 =============================================================================
   DATABASE - Persistência de Ataques com SQLite
@@ -40,7 +39,6 @@ class AttackDatabase:
 
     def __init__(self, db_path: str = None):
         if db_path is None:
-            # Procura a pasta data/ relativa ao backend
             base_dir = os.path.dirname(os.path.abspath(__file__))
             data_dir = os.path.join(base_dir, "..", "data")
             os.makedirs(data_dir, exist_ok=True)
@@ -120,7 +118,6 @@ class AttackDatabase:
             """)
             conn.commit()
 
-    # ─── Inserção ──────────────────────────────────────────────────
 
     def save_attack(self, attack: dict) -> int:
         """
@@ -201,7 +198,6 @@ class AttackDatabase:
             conn.commit()
         return count
 
-    # ─── Consultas ─────────────────────────────────────────────────
 
     def get_recent(self, limit: int = 50) -> List[dict]:
         """Retorna os ataques mais recentes."""
@@ -302,7 +298,6 @@ class AttackDatabase:
             """, params).fetchall()
             return [dict(r) for r in rows]
 
-    # ─── Estatísticas ──────────────────────────────────────────────
 
     def get_stats(self) -> dict:
         """Estatísticas gerais do banco."""
@@ -406,7 +401,6 @@ class AttackDatabase:
             """, (since,)).fetchall()
             return [dict(r) for r in rows]
 
-    # ─── Manutenção ────────────────────────────────────────────────
 
     def cleanup(self, days: int = 30):
         """Remove registros mais antigos que N dias."""

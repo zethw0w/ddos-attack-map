@@ -1,4 +1,3 @@
-# REFERÊNCIAS: [REF 9] @pythonandchill - API Protection | [REF 13] @pocketflow - FastAPI WebSocket | [REF 14] @sagar9225 - Threat Intel Aggregator
 """
 =============================================================================
   LIVE DDOS ATTACK MAP - Backend Server v2.0
@@ -17,14 +16,20 @@
 =============================================================================
 """
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Request, Security, HTTPException, status, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.security import APIKeyHeader
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from pydantic import BaseModel, ValidationError
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+from collections import deque
 from datetime import datetime, timedelta
 from typing import List, Optional
 
@@ -34,7 +39,6 @@ from cloudflare_radar import CloudflareRadar
 from threat_classifier import ThreatClassifier
 from database import AttackDatabase
 
-# ─── Configuração de Logging ───────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -42,7 +46,30 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ddos-map")
 
-# ─── Inicialização do App ──────────────────────────────────────────
+limiter = Limiter(key_func=get_remote_address)
+
+_API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+async def verify_api_key(api_key: str = Security(_API_KEY_HEADER)):
+    """
+    Verificação opcional de API key.
+    Se API_SECRET_KEY não estiver configurada no .env, a auth é desabilitada
+    (compatível com uso educacional/demo sem configuração extra).
+    """
+    expected = os.getenv("API_SECRET_KEY", "")
+    if not expected:
+        return
+    if api_key != expected:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="API key inválida. Configure X-API-Key no header.",
+        )
+
+class WSClientMessage(BaseModel):
+    """Schema de mensagens enviadas pelo cliente via WebSocket."""
+    type: str
+    filter: Optional[str] = None
+
 app = FastAPI(
     title="Live DDoS Attack Map API",
     description="""
@@ -86,23 +113,26 @@ Cada ataque é mapeado para uma técnica MITRE ATT&CK (ex: SYN Flood → T1498.0
     ]
 )
 
-# CORS - permite conexões do frontend
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173")
+ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Em produção, especifique o domínio do frontend
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# ─── Inicializar Serviços ─────────────────────────────────────────
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
 abuse_client = AbuseIPDBClient()
 geolocator = GeoLocator()
 cloudflare = CloudflareRadar()
 classifier = ThreatClassifier()
 db = AttackDatabase()
 
-# ─── Gerenciador de Conexões WebSocket ─────────────────────────────
 class ConnectionManager:
     """
     Gerencia múltiplas conexões WebSocket simultaneamente.
@@ -110,7 +140,7 @@ class ConnectionManager:
     """
     def __init__(self):
         self.active_connections: List[WebSocket] = []
-        self.attack_history: List[dict] = []
+        self.attack_history: deque = deque(maxlen=500)
         self.stats = {
             "total_attacks": 0,
             "active_connections": 0,
@@ -127,12 +157,11 @@ class ConnectionManager:
         self.stats["active_connections"] = len(self.active_connections)
         logger.info(f"Nova conexão WebSocket. Total: {len(self.active_connections)}")
 
-        # Envia histórico recente ao novo cliente
         if self.attack_history:
             try:
                 await websocket.send_json({
                     "type": "history",
-                    "data": self.attack_history[-50:]  # Últimos 50 ataques
+                    "data": list(self.attack_history)[-50:]
                 })
             except Exception as e:
                 logger.warning(f"Falha ao enviar histórico para novo cliente: {type(e).__name__}: {e}")
@@ -145,12 +174,9 @@ class ConnectionManager:
     async def broadcast_attack(self, attack: dict):
         """Envia um ataque para todos os clientes conectados e salva no banco."""
         self.attack_history.append(attack)
-        if len(self.attack_history) > 500:
-            self.attack_history = self.attack_history[-500:]
 
         self._update_stats(attack)
 
-        # ─── Persistir no SQLite ───────────────────────────────
         try:
             db.save_attack({
                 "timestamp": attack.get("timestamp"),
@@ -175,7 +201,6 @@ class ConnectionManager:
         except Exception as e:
             logger.error(f"Erro ao salvar no banco: {e}")
 
-        # ─── Broadcast via WebSocket ───────────────────────────
         message = json.dumps({
             "type": "attack",
             "data": attack,
@@ -214,7 +239,6 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
-# ─── MITRE ATT&CK Mapping ──────────────────────────────────────────
 MITRE_MAP = {
     "SYN Flood":         {"id": "T1498.001", "tactic": "Impact", "name": "Direct Network Flood"},
     "UDP Flood":         {"id": "T1498.001", "tactic": "Impact", "name": "Direct Network Flood"},
@@ -245,7 +269,17 @@ def get_mitre_mapping(attack_type: str) -> dict:
     return MITRE_DEFAULT
 
 
-# ─── Pipeline de Processamento de Ataques ──────────────────────────
+def is_valid_ip(ip: str) -> bool:
+    """Verifica se uma string é um endereço IPv4 ou IPv6 válido."""
+    if not ip:
+        return False
+    try:
+        ipaddress.ip_address(ip)
+        return True
+    except ValueError:
+        return False
+
+
 async def process_attack(raw_data: dict) -> dict:
     """
     Pipeline completo de processamento:
@@ -258,14 +292,16 @@ async def process_attack(raw_data: dict) -> dict:
     source_ip = raw_data.get("source_ip", "")
     target_ip = raw_data.get("target_ip", "")
 
-    # 1. Geolocalização
+    if not is_valid_ip(source_ip):
+        source_ip = "0.0.0.0"
+    if not is_valid_ip(target_ip):
+        target_ip = "0.0.0.0"
+
     source_geo = geolocator.locate(source_ip)
     target_geo = geolocator.locate(target_ip)
 
-    # 2. Reputação do IP (AbuseIPDB)
     abuse_data = await abuse_client.check_ip(source_ip)
 
-    # 3. Classificação ML
     threat_prediction = classifier.predict({
         "abuse_score": abuse_data.get("abuse_confidence_score", 0),
         "total_reports": abuse_data.get("total_reports", 0),
@@ -273,11 +309,9 @@ async def process_attack(raw_data: dict) -> dict:
         "port": raw_data.get("port", 80),
     })
 
-    # 4. Mapeamento MITRE ATT&CK
     attack_type = raw_data.get("attack_type", "Unknown")
     mitre = get_mitre_mapping(attack_type)
 
-    # 5. Montar objeto final
     attack = {
         "id": f"atk_{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')}",
         "timestamp": datetime.utcnow().isoformat(),
@@ -307,12 +341,11 @@ async def process_attack(raw_data: dict) -> dict:
         "abuse_score": abuse_data.get("abuse_confidence_score", 0),
         "total_reports": abuse_data.get("total_reports", 0),
         "mitre": mitre,
+        "model_used": threat_prediction.get("model_used", "unknown"),
     }
 
     return attack
 
-
-# ─── Endpoints da API (originais) ─────────────────────────────────
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 async def root():
@@ -402,7 +435,7 @@ async def get_recent_attacks(limit: int = 50):
     **Nota:** Para dados persistidos entre sessões, use `/api/db/attacks`.
     """
     return {
-        "attacks": manager.attack_history[-limit:],
+        "attacks": list(manager.attack_history)[-limit:],
         "total": len(manager.attack_history),
     }
 
@@ -426,12 +459,22 @@ async def get_attacks_by_country(country_code: str):
 
 
 @app.post("/api/attacks/report", tags=["Ingest"])
-async def report_attack(attack_data: dict):
+@limiter.limit("30/minute")
+async def report_attack(
+    request: Request,
+    attack_data: dict,
+    _: None = Depends(verify_api_key),
+):
     """
     **Receber ataque de fonte externa (honeypot, sniffer, etc)**
 
     Endpoint para ingestão de ataques detectados por módulos externos.
     O ataque passa pelo pipeline completo: geolocalização → AbuseIPDB → ML → WebSocket → SQLite.
+
+    **Rate limit:** 30 requisições/minuto por IP.
+
+    **Auth (opcional):** Configure `API_SECRET_KEY` no `.env` e envie `X-API-Key: <chave>` no header.
+    Se `API_SECRET_KEY` não estiver configurada, a autenticação é desabilitada.
 
     **Body JSON esperado:**
     ```json
@@ -455,8 +498,6 @@ async def report_attack(attack_data: dict):
         logger.error(f"Erro ao processar ataque: {e}")
         return {"status": "error", "message": str(e)}
 
-
-# ─── Endpoints do Banco de Dados (NOVOS v2.0) ─────────────────────
 
 @app.get("/api/db/attacks", tags=["Database"])
 async def db_get_attacks(
@@ -601,7 +642,40 @@ async def db_export():
     return {"status": "empty", "message": "Nenhum ataque para exportar"}
 
 
-# ─── WebSocket Endpoint ───────────────────────────────────────────
+@app.get("/api/ml/info", tags=["Analytics"])
+async def ml_model_info():
+    """
+    **Informações sobre os modelos ML carregados**
+
+    Mostra quais modelos estão ativos, suas acurácias e classes suportadas.
+
+    **Modelos disponíveis:**
+    - **CIC Binary** (99.65%): Detecção BENIGN vs DDoS
+    - **CIC Multi-class** (94.03%): Classificação em 11 tipos de ataque
+    - **IP Classifier**: Scoring por AbuseIPDB features (fallback)
+    - **Rules**: Heurísticas baseadas em regras (sempre disponível)
+
+    **Dataset:** CIC-DDoS2019 — University of New Brunswick (Sharafaldin et al., 2019)
+    """
+    return classifier.get_model_info()
+
+
+@app.post("/api/ml/predict-flow", tags=["Analytics"])
+async def ml_predict_flow(flow_data: dict):
+    """
+    **Classificar tráfego de rede com modelo CIC-DDoS2019**
+
+    Envia features de tráfego extraídas com CICFlowMeter e recebe a classificação.
+    O pipeline usa dois modelos em cascata:
+    1. Binário (99.65%): É ataque?
+    2. Multi-classe (94.03%): Qual tipo?
+
+    **Body JSON:** dict com as 77 features do CICFlowMeter
+    (Flow Duration, Total Fwd Packets, Fwd Packet Length Mean, SYN Flag Count, etc)
+    """
+    result = classifier.predict_flow(flow_data)
+    return result
+
 
 @app.websocket("/ws/attacks")
 async def websocket_attacks(websocket: WebSocket):
@@ -612,23 +686,27 @@ async def websocket_attacks(websocket: WebSocket):
     await manager.connect(websocket)
     try:
         while True:
-            # Mantém a conexão aberta e escuta mensagens do cliente
             data = await websocket.receive_text()
-            message = json.loads(data)
 
-            # Cliente pode enviar filtros
-            if message.get("type") == "filter":
-                logger.info(f"Filtro recebido: {message.get('filter')}")
+            try:
+                message = WSClientMessage.model_validate_json(data)
+            except ValidationError:
+                await websocket.send_json({
+                    "type": "error",
+                    "message": "Formato inválido. Esperado: {\"type\": \"get_stats\" | \"get_db_stats\" | \"filter\"}"
+                })
+                continue
 
-            # Cliente pode solicitar estatísticas
-            elif message.get("type") == "get_stats":
+            if message.type == "filter":
+                logger.info(f"Filtro recebido: {message.filter}")
+
+            elif message.type == "get_stats":
                 await websocket.send_json({
                     "type": "stats",
                     "data": manager.stats
                 })
 
-            # Cliente pode solicitar dados do banco
-            elif message.get("type") == "get_db_stats":
+            elif message.type == "get_db_stats":
                 await websocket.send_json({
                     "type": "db_stats",
                     "data": db.get_stats()
@@ -640,8 +718,6 @@ async def websocket_attacks(websocket: WebSocket):
         logger.error(f"Erro no WebSocket: {e}")
         manager.disconnect(websocket)
 
-
-# ─── Background Tasks ─────────────────────────────────────────────
 
 async def cloudflare_feed():
     """
@@ -655,17 +731,17 @@ async def cloudflare_feed():
             for raw_attack in attacks:
                 processed = await process_attack(raw_attack)
                 await manager.broadcast_attack(processed)
-                await asyncio.sleep(0.5)  # Delay entre ataques para visualização
+                await asyncio.sleep(0.5)
         except Exception as e:
             logger.error(f"Erro no feed Cloudflare: {e}")
 
-        await asyncio.sleep(30)  # Consulta a cada 30 segundos
+        await asyncio.sleep(30)
 
 
 async def db_cleanup_task():
     """Limpeza periódica do banco (remove registros > 30 dias)."""
     while True:
-        await asyncio.sleep(3600 * 6)  # A cada 6 horas
+        await asyncio.sleep(3600 * 6)
         try:
             deleted = db.cleanup(days=30)
             if deleted > 0:
@@ -685,14 +761,10 @@ async def startup_event():
     logger.info(f"  Database:   {db.db_path} ({db.get_db_size()})")
     logger.info("=" * 60)
 
-    # Inicia o feed de dados em background
     asyncio.create_task(cloudflare_feed())
 
-    # Inicia a limpeza periódica do banco
     asyncio.create_task(db_cleanup_task())
 
-
-# ─── Executar ──────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import uvicorn

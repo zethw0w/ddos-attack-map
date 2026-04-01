@@ -24,7 +24,8 @@ import React, { useRef, useEffect, useState, useCallback } from "react";
 import * as THREE from "three";
 
 // ─── Config ────────────────────────────────────────────────────────
-const WS_URL = "ws://localhost:8000/ws/attacks";
+// Prioridade: variável de ambiente VITE_WS_URL → detecção automática pelo hostname
+const WS_URL = import.meta.env.VITE_WS_URL ?? `ws://${window.location.hostname}:8000/ws/attacks`;
 const RECONNECT_DELAY = 5000;
 const MAX_ARCS = 60;
 const MAX_LOG = 100;

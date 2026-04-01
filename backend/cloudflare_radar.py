@@ -1,4 +1,3 @@
-# REFERÊNCIAS: [REF 3] @darkmarc (Substack) - DDoS Detection Techniques: activity profiling, change-point, wavelet
 """
 =============================================================================
   MÓDULO: Cloudflare Radar API Client
@@ -23,7 +22,6 @@ from dotenv import load_dotenv
 load_dotenv()
 logger = logging.getLogger("cloudflare-radar")
 
-# Tipos de ataque DDoS conhecidos com metadados
 ATTACK_TYPES = {
     "SYN Flood": {"color": "#ff1744", "severity": "critical", "layer": "L3/L4", "protocol": "TCP"},
     "UDP Flood": {"color": "#ff9100", "severity": "high", "layer": "L3/L4", "protocol": "UDP"},
@@ -105,7 +103,6 @@ class CloudflareRadar:
             }
 
             async with aiohttp.ClientSession() as session:
-                # 1. Buscar resumo de ataques nas layers L3/L4
                 async with session.get(
                     f"{self.BASE_URL}/attacks/layer3/summary",
                     headers=headers,
@@ -116,7 +113,6 @@ class CloudflareRadar:
                         result = data.get("result", {})
                         logger.info(f"Cloudflare Radar: dados L3 recebidos")
 
-                        # Processar os dados da API
                         summary = result.get("summary_0", {})
                         for vector, percentage in summary.items():
                             attack_type = self._map_vector_to_type(vector)
@@ -125,7 +121,6 @@ class CloudflareRadar:
                                     attack_type, float(percentage) if percentage else 0
                                 ))
 
-                # 2. Buscar top localizações de origem
                 async with session.get(
                     f"{self.BASE_URL}/attacks/layer3/top/locations/origin",
                     headers=headers,
@@ -136,7 +131,6 @@ class CloudflareRadar:
                         data = await response.json()
                         logger.info(f"Cloudflare Radar: top locations recebidas")
 
-                # 3. Buscar ataques L7 (HTTP)
                 async with session.get(
                     f"{self.BASE_URL}/attacks/layer7/summary",
                     headers=headers,
@@ -151,7 +145,6 @@ class CloudflareRadar:
         except Exception as e:
             logger.error(f"Cloudflare Radar: erro - {e}")
 
-        # Se não conseguiu dados reais, gera simulados
         if not attacks:
             attacks = self._generate_simulated_attacks()
 
@@ -170,21 +163,17 @@ class CloudflareRadar:
         now = datetime.utcnow()
 
         for i in range(count):
-            
             attack_types = list(ATTACK_TYPES.keys())
-            weights = [15, 20, 12, 10, 8, 3, 8, 5, 7, 4, 5, 3]  # % por tipo
+            weights = [15, 20, 12, 10, 8, 3, 8, 5, 7, 4, 5, 3]
             attack_type = random.choices(attack_types, weights=weights, k=1)[0]
             atk_meta = ATTACK_TYPES[attack_type]
 
-            
             source = random.choice(COMMON_ATTACK_SOURCES)
             target = random.choice(COMMON_TARGETS)
 
-            
             source_ip = self._generate_ip(source[0])
             target_ip = self._generate_ip(target[0])
 
-            
             bw_ranges = {
                 "critical": (50, 500),
                 "high": (10, 100),
@@ -212,7 +201,6 @@ class CloudflareRadar:
 
     def _generate_ip(self, country_code: str) -> str:
         """Gera um IP simulado baseado no país."""
-        
         ranges = {
             "CN": [(1, 36), (58, 61), (101, 125)],
             "US": [(3, 8), (12, 15), (44, 54)],

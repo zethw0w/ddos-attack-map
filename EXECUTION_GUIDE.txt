@@ -1,0 +1,323 @@
+================================================================================
+  LIVE DDOS ATTACK MAP — EXECUTION GUIDE
+  Guia completo para executar todas as features do projeto
+================================================================================
+
+REQUISITOS MÍNIMOS
+------------------
+  - Python 3.11+
+  - Node.js 20+
+  - pip
+  - Git
+
+================================================================================
+  PARTE 1 — SETUP INICIAL (fazer apenas uma vez)
+================================================================================
+
+1. Instalar dependências Python
+   ----------------------------
+   pip install -r requirements.txt
+
+2. Configurar variáveis de ambiente (opcional)
+   --------------------------------------------
+   cp .env.example .env
+
+   Editar .env e preencher os valores desejados:
+     ABUSEIPDB_API_KEY       → https://www.abuseipdb.com/register  (1000 req/day grátis)
+     CLOUDFLARE_RADAR_TOKEN  → https://dash.cloudflare.com/profile/api-tokens
+     MAXMIND_LICENSE_KEY     → https://dev.maxmind.com  (GeoLite2-City.mmdb)
+     ALLOWED_ORIGINS         → origens CORS para produção
+     API_SECRET_KEY          → chave para o endpoint /api/attacks/report (opcional)
+
+   NOTA: Todos os campos são opcionais.
+         O sistema tem fallback simulado para cada um deles.
+         O projeto funciona 100% sem nenhuma API key configurada.
+
+3. Instalar dependências frontend
+   --------------------------------
+   cd frontend/app
+   npm install
+   cd ../..
+
+================================================================================
+  PARTE 2 — EXECUÇÃO BÁSICA (backend + frontend)
+================================================================================
+
+Terminal 1 — Backend
+  cd backend
+  python main.py
+
+  Acesso:
+    API REST   → http://localhost:8000
+    Swagger UI → http://localhost:8000/docs
+    WebSocket  → ws://localhost:8000/ws/attacks
+
+Terminal 2 — Frontend
+  cd frontend/app
+  npm run dev
+
+  Acesso:
+    Mapa 3D + Dashboard → http://localhost:5173
+
+================================================================================
+  PARTE 3 — FEATURES INDIVIDUAIS
+================================================================================
+
+3.1  MAPA 3D (Three.js Globe)
+  ----------------------------
+  Acesse: http://localhost:5173
+  O que ver:
+    - Globo 3D com textura NASA Blue Marble
+    - Arcos coloridos por severidade (vermelho=crítico, laranja=alto, etc.)
+    - City dots nos países atacantes/alvos
+    - Glow atmosférico
+    - Câmera rotacionável com mouse
+
+3.2  SOC DASHBOARD (painel ao lado do globo)
+  -------------------------------------------
+  Acesse: http://localhost:5173
+  O que ver:
+    - Total de ataques, ataques/min, países únicos, pico de ataques
+    - Indicadores de tendência (↑ ↓)
+    - Top 5 países atacantes
+    - Distribuição de severidade (barras coloridas)
+    - Log de ataques ao vivo (últimos eventos com MITRE ATT&CK tags)
+
+3.3  WEBSOCKET — Stream de ataques em tempo real
+  ------------------------------------------------
+  Conectar manualmente via wscat ou browser console:
+
+    // No console do browser (F12):
+    const ws = new WebSocket('ws://localhost:8000/ws/attacks');
+    ws.onmessage = (e) => console.log(JSON.parse(e.data));
+
+  Estrutura da mensagem recebida:
+    {
+      "type": "attack",
+      "data": {
+        "id": "uuid",
+        "source_ip": "x.x.x.x",
+        "source_country": "CN",
+        "source_lat": 39.9,
+        "source_lon": 116.3,
+        "target_country": "US",
+        "target_lat": 37.7,
+        "target_lon": -122.4,
+        "attack_type": "SYN Flood",
+        "severity": "critical",
+        "is_ddos": true,
+        "confidence": 87.5,
+        "bandwidth_gbps": 12.4,
+        "mitre_technique": "T1498",
+        "mitre_tactic": "Impact",
+        "timestamp": "2024-01-15T10:30:00Z"
+      }
+    }
+
+  Enviar filtro pelo WebSocket (feature client-side):
+    ws.send(JSON.stringify({ "type": "filter", "filter": "critical" }))
+
+3.4  SWAGGER UI — Documentação interativa da API
+  ------------------------------------------------
+  Acesse: http://localhost:8000/docs
+
+  Permite testar todos os endpoints diretamente no browser
+  sem precisar de curl ou Postman.
+
+3.5  API REST — Endpoints disponíveis
+  -------------------------------------
+  Todos os exemplos usam curl. Também funcionam no Swagger UI.
+
+  3.5.1  Stats em tempo real
+    curl http://localhost:8000/api/stats
+
+  3.5.2  Ataques recentes (sessão em memória, últimos 500)
+    curl http://localhost:8000/api/attacks/recent?limit=50
+
+  3.5.3  Filtrar ataques por país
+    curl http://localhost:8000/api/attacks/by-country/CN
+
+  3.5.4  Reportar ataque manualmente (ingest endpoint)
+    curl -X POST http://localhost:8000/api/attacks/report \
+      -H "Content-Type: application/json" \
+      -d '{"source_ip":"45.33.32.156","attack_type":"SYN Flood","port":80}'
+
+    NOTA: Rate limited a 30 requisições/minuto por IP.
+          Se API_SECRET_KEY estiver configurado no .env,
+          adicionar header: -H "X-API-Key: <sua_chave>"
+
+  3.5.5  Consultar banco SQLite com filtros
+    curl "http://localhost:8000/api/db/attacks?country=CN&severity=critical&limit=20"
+    curl "http://localhost:8000/api/db/attacks?attack_type=SYN+Flood"
+    curl "http://localhost:8000/api/db/attacks?start_date=2024-01-01&end_date=2024-12-31"
+    curl "http://localhost:8000/api/db/attacks?ip=1.2.3.4"
+
+  3.5.6  Analytics do banco de dados
+    curl http://localhost:8000/api/db/stats
+    curl http://localhost:8000/api/db/timeline?hours=24
+    curl http://localhost:8000/api/db/top/ips?limit=10
+    curl http://localhost:8000/api/db/top/countries?limit=10
+    curl http://localhost:8000/api/db/top/types
+
+  3.5.7  Exportar todos os ataques como CSV
+    curl http://localhost:8000/api/db/export -o attacks_export.csv
+
+  3.5.8  Info dos modelos ML
+    curl http://localhost:8000/api/ml/info
+
+  3.5.9  Classificar fluxo de rede com ML (CIC-DDoS2019)
+    curl -X POST http://localhost:8000/api/ml/predict-flow \
+      -H "Content-Type: application/json" \
+      -d '{
+        "Flow Duration": 120000,
+        "Total Fwd Packets": 1500,
+        "Total Backward Packets": 2,
+        "SYN Flag Count": 1450,
+        "Fwd Packet Length Mean": 64,
+        "Flow Packets/s": 12500
+      }'
+
+    Retorna: attack_type, is_ddos, severity, confidence, model_used
+
+================================================================================
+  PARTE 4 — MÓDULOS OPCIONAIS
+================================================================================
+
+4.1  PACKET SNIFFER (detecção local de DDoS em tempo real)
+  ----------------------------------------------------------
+  Requer: privilégios de administrador + Scapy instalado
+
+  Linux/macOS:
+    sudo python sniffer/packet_sniffer.py --interface eth0 --api http://localhost:8000
+
+  Windows (terminal como Administrador):
+    python sniffer/packet_sniffer.py --interface "Ethernet" --api http://localhost:8000
+
+  Parâmetros disponíveis:
+    --interface     Interface de rede (default: todas)
+    --api           URL do backend (default: http://localhost:8000)
+    --threshold-pps Pacotes/s para trigger de alerta (default: 100)
+    --threshold-syn SYN/s para trigger de SYN Flood (default: 50)
+    --pcap-dir      Pasta para salvar PCAPs suspeitos (default: captures/)
+
+  O sniffer detecta:
+    - SYN Flood
+    - UDP Flood
+    - ICMP Flood
+    - DNS Amplification
+    - High Rate Traffic (>500 pkt/s de um único IP)
+
+  Ao detectar, envia automaticamente o alerta para o backend via
+  POST /api/attacks/report e o ataque aparece no mapa em tempo real.
+
+  PCAPs suspeitos são salvos automaticamente em captures/ a cada 100 pacotes.
+
+4.2  HONEYPOT INTEGRATION (Cowrie SSH)
+  --------------------------------------
+  Requer: Cowrie SSH honeypot rodando com log JSON habilitado
+
+  Monitorar log real do Cowrie:
+    python honeypot/honeypot_feed.py \
+      --log ~/cowrie/var/log/cowrie/cowrie.json \
+      --api http://localhost:8000
+
+  Modo de teste (gera eventos simulados sem Cowrie):
+    python honeypot/honeypot_feed.py --test --api http://localhost:8000
+
+  Eventos monitorados: login attempts, comandos executados, sessões SSH.
+  Cada evento vira um ataque no mapa com attack_type "SSH Brute Force".
+
+================================================================================
+  PARTE 5 — ML: TREINAR MODELOS DO ZERO
+================================================================================
+
+Os modelos já vêm pré-treinados em models/.
+Treinar novamente só é necessário se quiser usar o dataset completo
+ou eliminar o aviso de versão do scikit-learn.
+
+Passo 1 — Obter o dataset CIC-DDoS2019
+  Opção A (recomendado) — CSV pré-extraído via Kaggle:
+    https://www.kaggle.com/datasets/dhoogla/cicddos2019
+    Baixar qualquer arquivo .csv (ex: Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv)
+
+  Opção B — PCAP binário original (UNB):
+    https://www.unb.ca/cic/datasets/ddos-2019.html
+    Converter para CSV com CICFlowMeter:
+      java -jar CICFlowMeter.jar -f capture.pcap -c output/
+
+Passo 2 — Treinar
+  cd backend
+
+  Classificador binário (BENIGN vs DDoS, ~99% accuracy):
+    python train_cic_model.py --data data/Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv --binary
+
+  Classificador multi-classe (11 tipos de ataque, ~94% accuracy):
+    python train_cic_model.py --data data/Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv
+
+  Combinar múltiplos CSVs:
+    python train_cic_model.py --data data/combined.csv --max-samples 30000
+
+  Modelos salvos automaticamente em models/ e carregados no próximo startup.
+
+================================================================================
+  PARTE 6 — TESTES
+================================================================================
+
+Backend (185 testes):
+  cd backend
+  pytest tests/ -v
+
+  Rodar por módulo:
+    pytest tests/test_main.py -v
+    pytest tests/test_classifier.py -v
+    pytest tests/test_database.py -v
+    pytest tests/test_abuseipdb.py -v
+
+Frontend (17 testes):
+  cd frontend/app
+  npm test
+
+  Build de produção (verificar TypeScript):
+    npm run build
+
+================================================================================
+  PARTE 7 — DOCKER (execução em containers)
+================================================================================
+
+Subir tudo com Docker Compose:
+  docker compose up --build
+
+  Frontend → http://localhost
+  Backend  → http://localhost:8000
+  Swagger  → http://localhost:8000/docs
+
+Parar:
+  docker compose down
+
+Rebuild apenas o backend:
+  docker compose up --build backend
+
+================================================================================
+  PARTE 8 — AVISO CONHECIDO (cosmético)
+================================================================================
+
+Ao iniciar o backend, pode aparecer:
+
+  InconsistentVersionWarning: Trying to unpickle estimator RandomForestClassifier
+  from version 1.8.0 when using version 1.6.1.
+
+PODE IGNORAR — os modelos funcionam normalmente.
+Ocorre porque os modelos CIC pré-treinados foram salvos com scikit-learn 1.8.0.
+Para eliminar: retreinar os modelos (Parte 5) ou atualizar scikit-learn para 1.8.0+.
+
+================================================================================
+  RESUMO RÁPIDO — SEQUÊNCIA MÍNIMA PARA RODAR
+================================================================================
+
+  pip install -r requirements.txt
+  cd frontend/app && npm install && cd ../..
+  cd backend && python main.py          ← Terminal 1
+  cd frontend/app && npm run dev        ← Terminal 2
+  Abrir http://localhost:5173
+
+================================================================================
